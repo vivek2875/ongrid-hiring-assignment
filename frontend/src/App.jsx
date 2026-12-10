@@ -8,6 +8,7 @@ import {
   ResponsiveContainer,
   CartesianGrid,
 } from "recharts";
+import { getPageTotal, getTotalPages, localDateString } from "./utils.js";
 
 const API = "/api";
 
@@ -32,32 +33,48 @@ function App() {
   const [msg, setMsg] = useState("");
 
   const loadCategories = useCallback(async () => {
-    const r = await fetch(`${API}/categories`);
-    const data = await r.json();
-    setCategories(Array.isArray(data) ? data : []);
+    try {
+      const r = await fetch(`${API}/categories`);
+      if (!r.ok) throw new Error("Could not load categories");
+      const data = await r.json();
+      setCategories(Array.isArray(data) ? data : []);
+    } catch (e) {
+      setMsg(String(e.message || e));
+    }
   }, []);
 
   const loadExpenses = useCallback(async () => {
-    const r = await fetch(
-      `${API}/expenses?page=${page}&per_page=${perPage}`
-    );
-    const data = await r.json();
-    setExpenses(data.items || []);
-    setTotal(data.total || 0);
+    try {
+      const r = await fetch(
+        `${API}/expenses?page=${page}&per_page=${perPage}`
+      );
+      if (!r.ok) throw new Error("Could not load expenses");
+      const data = await r.json();
+      setExpenses(data.items || []);
+      setTotal(data.total || 0);
+    } catch (e) {
+      setMsg(String(e.message || e));
+    }
   }, [page, perPage]);
 
   const loadMonthlyReport = useCallback(async () => {
-    const r = await fetch(
-      `${API}/reports/monthly?year=${year}&month=${month}`
-    );
-    const data = await r.json();
-    setMonthlyByCat(data.category_totals_for_chart || []);
+    try {
+      const r = await fetch(
+        `${API}/reports/monthly?year=${year}&month=${month}`
+      );
+      if (!r.ok) throw new Error("Could not load monthly report");
+      const data = await r.json();
+      setMonthlyByCat(data.category_totals_for_chart || []);
+    } catch (e) {
+      setMsg(String(e.message || e));
+    }
   }, [year, month]);
 
   const loadTrend = useCallback(async () => {
     setChartError(null);
     try {
       const r = await fetch(`${API}/reports/monthly-trend`);
+      if (!r.ok) throw new Error("Could not load monthly trend");
       const data = await r.json();
       const series = data.monthly_series.map((row) => ({
         month: row.month,
@@ -85,17 +102,21 @@ function App() {
   const addCategory = async (e) => {
     e.preventDefault();
     setMsg("");
-    const r = await fetch(`${API}/categories`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name: catName }),
-    });
-    if (r.ok) {
-      setCatName("");
-      loadCategories();
-    } else {
-      const j = await r.json().catch(() => ({}));
-      setMsg(j.error || "Failed");
+    try {
+      const r = await fetch(`${API}/categories`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: catName }),
+      });
+      if (r.ok) {
+        setCatName("");
+        loadCategories();
+      } else {
+        const j = await r.json().catch(() => ({}));
+        setMsg(j.error || "Failed");
+      }
+    } catch (e) {
+      setMsg(String(e.message || e));
     }
   };
 
@@ -104,37 +125,50 @@ function App() {
     setMsg("");
     const dateStr =
       form.expense_date ||
-      new Date().toISOString().slice(0, 10);
-    const r = await fetch(`${API}/expenses`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        category_id: Number(form.category_id),
-        amount: form.amount,
-        description: form.description,
-        expense_date: dateStr,
-      }),
-    });
-    if (r.ok) {
-      setForm((f) => ({ ...f, amount: "", description: "" }));
-      loadExpenses();
-      loadMonthlyReport();
-      loadTrend();
-    } else {
-      const j = await r.json().catch(() => ({}));
-      setMsg(j.error || "Failed");
+      localDateString();
+    try {
+      const r = await fetch(`${API}/expenses`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          category_id: Number(form.category_id),
+          amount: form.amount,
+          description: form.description,
+          expense_date: dateStr,
+        }),
+      });
+      if (r.ok) {
+        setForm((f) => ({ ...f, amount: "", description: "" }));
+        loadExpenses();
+        loadMonthlyReport();
+        loadTrend();
+      } else {
+        const j = await r.json().catch(() => ({}));
+        setMsg(j.error || "Failed");
+      }
+    } catch (e) {
+      setMsg(String(e.message || e));
     }
   };
 
   const removeExpense = async (id) => {
-    await fetch(`${API}/expenses/${id}`, { method: "DELETE" });
-    loadExpenses();
-    loadMonthlyReport();
-    loadTrend();
+    setMsg("");
+    try {
+      const r = await fetch(`${API}/expenses/${id}`, { method: "DELETE" });
+      if (!r.ok) {
+        const data = await r.json().catch(() => ({}));
+        throw new Error(data.error || "Failed to delete expense");
+      }
+      loadExpenses();
+      loadMonthlyReport();
+      loadTrend();
+    } catch (e) {
+      setMsg(String(e.message || e));
+    }
   };
 
-  const pageTotal = expenses.reduce((a, e) => a + e.amount, 0);
-  const totalPages = Math.max(1, Math.floor(total / perPage));
+  const pageTotal = getPageTotal(expenses);
+  const totalPages = getTotalPages(total, perPage);
 
   return (
     <>
@@ -165,6 +199,7 @@ function App() {
             <div>
               <label>Category</label>
               <select
+                required
                 value={form.category_id}
                 onChange={(e) =>
                   setForm((f) => ({ ...f, category_id: e.target.value }))
@@ -181,8 +216,11 @@ function App() {
             <div>
               <label>Amount</label>
               <input
-                type="text"
+                type="number"
                 inputMode="decimal"
+                min="0.01"
+                step="0.01"
+                required
                 value={form.amount}
                 onChange={(e) =>
                   setForm((f) => ({ ...f, amount: e.target.value }))
@@ -242,7 +280,7 @@ function App() {
           </div>
         </div>
         <p className="muted">
-          Sum on this page (strings): <strong>{String(pageTotal)}</strong>
+          Sum on this page: <strong>{pageTotal.toFixed(2)}</strong>
         </p>
         <div className="chart-wrap">
           <ResponsiveContainer width="100%" height="100%">

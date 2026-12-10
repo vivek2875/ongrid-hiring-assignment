@@ -1,7 +1,10 @@
 node_modules/
 venv/
+.venv/
 .env
 __pycache__/
 *.pyc
+.pytest_cache/
 dist/
+npm-debug.log*
 .DS_Store

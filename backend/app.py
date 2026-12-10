@@ -1,14 +1,65 @@
 """
 Expense Tracker API — Flask + MySQL.
 """
-from datetime import datetime, date
+from datetime import date
 from calendar import monthrange
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+import os
 
 from flask import Flask, jsonify, request
 from flask_cors import CORS
 
 from config import Config
 from models import db, Category, Expense
+
+
+MONEY_PLACES = Decimal("0.01")
+
+
+def error(message, status=400):
+    return jsonify({"error": message}), status
+
+
+def parse_positive_int(value, field):
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{field} must be an integer")
+    if parsed < 1:
+        raise ValueError(f"{field} must be at least 1")
+    return parsed
+
+
+def parse_expense_date(value):
+    if not isinstance(value, str):
+        raise ValueError("expense_date must be YYYY-MM-DD")
+    try:
+        return date.fromisoformat(value)
+    except ValueError:
+        raise ValueError("expense_date must be YYYY-MM-DD")
+
+
+def parse_amount(value):
+    try:
+        amount = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        raise ValueError("amount must be a valid number")
+    if not amount.is_finite() or amount <= 0:
+        raise ValueError("amount must be greater than zero")
+    if amount.as_tuple().exponent < -2:
+        raise ValueError("amount must have at most two decimal places")
+    return amount.quantize(MONEY_PLACES, rounding=ROUND_HALF_UP)
+
+
+def serialize_expense(expense):
+    return {
+        "id": expense.id,
+        "category_id": expense.category_id,
+        "category_name": expense.category.name if expense.category else "",
+        "amount": format(expense.amount, ".2f"),
+        "description": expense.description or "",
+        "expense_date": expense.expense_date.isoformat(),
+    }
 
 
 def create_app():
@@ -30,7 +81,9 @@ def create_app():
         data = request.get_json() or {}
         name = (data.get("name") or "").strip()
         if not name:
-            return jsonify({"error": "name required"}), 400
+            return error("name required")
+        if len(name) > 128:
+            return error("name must be 128 characters or fewer")
         if Category.query.filter_by(name=name).first():
             return jsonify({"error": "exists"}), 409
         c = Category(name=name)
@@ -40,35 +93,30 @@ def create_app():
 
     @app.route("/api/categories/<int:cid>", methods=["DELETE"])
     def delete_category(cid):
-        c = Category.query.get(cid)
+        c = db.session.get(Category, cid)
         if not c:
-            return jsonify({"error": "not found"}), 404
-        Expense.query.filter_by(category_id=cid).update({"is_deleted": 1})
+            return error("not found", 404)
+        if Expense.query.filter_by(category_id=cid).first():
+            return error("cannot delete a category with expenses", 409)
         db.session.delete(c)
         db.session.commit()
         return jsonify({"ok": True})
 
     @app.route("/api/expenses", methods=["GET"])
     def list_expenses():
-        page = int(request.args.get("page", 1))
-        per_page = min(int(request.args.get("per_page", 10)), 50)
-        offset = page * per_page
-        q = Expense.query
+        try:
+            page = parse_positive_int(request.args.get("page", 1), "page")
+            per_page = parse_positive_int(request.args.get("per_page", 10), "per_page")
+        except ValueError as exc:
+            return error(str(exc))
+        per_page = min(per_page, 50)
+        offset = (page - 1) * per_page
+        q = Expense.query.filter(Expense.is_deleted == 0)
         rows = q.order_by(Expense.expense_date.desc(), Expense.id.desc()).offset(offset).limit(per_page).all()
-        total = Expense.query.count()
+        total = q.count()
         return jsonify(
             {
-                "items": [
-                    {
-                        "id": e.id,
-                        "category_id": e.category_id,
-                        "category_name": e.category.name if e.category else "",
-                        "amount": str(e.amount),
-                        "description": e.description or "",
-                        "expense_date": e.expense_date.isoformat() if e.expense_date else None,
-                    }
-                    for e in rows
-                ],
+                "items": [serialize_expense(e) for e in rows],
                 "page": page,
                 "per_page": per_page,
                 "total": total,
@@ -83,48 +131,47 @@ def create_app():
         description = data.get("description") or ""
         expense_date = data.get("expense_date")
         if category_id is None or amount is None or not expense_date:
-            return jsonify({"error": "category_id, amount, expense_date required"}), 400
-        if not Category.query.get(int(category_id)):
-            return jsonify({"error": "invalid category"}), 400
+            return error("category_id, amount, expense_date required")
+        try:
+            category_id = parse_positive_int(category_id, "category_id")
+            amount = parse_amount(amount)
+            expense_date = parse_expense_date(expense_date)
+        except ValueError as exc:
+            return error(str(exc))
+        if not db.session.get(Category, category_id):
+            return error("invalid category")
         e = Expense(
-            category_id=int(category_id),
-            amount=str(amount),
+            category_id=category_id,
+            amount=amount,
             description=str(description)[:512],
-            expense_date=datetime.strptime(expense_date[:10], "%Y-%m-%d").date(),
+            expense_date=expense_date,
         )
         db.session.add(e)
         db.session.commit()
         return (
-            jsonify(
-                {
-                    "id": e.id,
-                    "category_id": e.category_id,
-                    "amount": str(e.amount),
-                    "description": e.description,
-                    "expense_date": e.expense_date.isoformat(),
-                }
-            ),
+            jsonify(serialize_expense(e)),
             201,
         )
 
     @app.route("/api/expenses/<int:eid>", methods=["DELETE"])
     def delete_expense(eid):
-        e = Expense.query.get(eid)
+        e = db.session.get(Expense, eid)
         if not e:
-            return jsonify({"error": "not found"}), 404
+            return error("not found", 404)
         e.is_deleted = 1
         db.session.commit()
         return jsonify({"ok": True})
 
     @app.route("/api/reports/monthly", methods=["GET"])
     def report_monthly():
-        year = request.args.get("year", type=int)
-        month = request.args.get("month", type=int)
-        today = datetime.utcnow().date()
-        if year is None:
-            year = today.year
-        if month is None:
-            month = today.month
+        today = date.today()
+        try:
+            year = parse_positive_int(request.args.get("year", today.year), "year")
+            month = parse_positive_int(request.args.get("month", today.month), "month")
+        except ValueError as exc:
+            return error(str(exc))
+        if month > 12:
+            return error("month must be between 1 and 12")
         start = date(year, month, 1)
         last_day = monthrange(year, month)[1]
         end = date(year, month, last_day)
@@ -137,10 +184,10 @@ def create_app():
         for e in active:
             key = e.category_id
             if key not in by_cat:
-                by_cat[key] = {"category_id": key, "category_name": e.category.name if e.category else "", "total": 0.0}
-            by_cat[key]["total"] += float(e.amount)
+                by_cat[key] = {"category_id": key, "category_name": e.category.name if e.category else "", "total": Decimal("0.00")}
+            by_cat[key]["total"] += e.amount
         series = [
-            {"category_name": v["category_name"], "total": v["total"]}
+            {"category_name": v["category_name"], "total": float(v["total"])}
             for v in by_cat.values()
         ]
         return jsonify(
@@ -148,13 +195,13 @@ def create_app():
                 "year": year,
                 "month": month,
                 "by_category": series,
-                "category_totals_for_chart": [{"name": x["category_name"], "amt": x["total"]} for x in series],
+                "category_totals_for_chart": [{"name": x["category_name"], "value": x["total"]} for x in series],
             }
         )
 
     @app.route("/api/reports/monthly-trend", methods=["GET"])
     def report_monthly_trend():
-        now = datetime.utcnow().date()
+        now = date.today()
         buckets = []
         for i in range(5, -1, -1):
             total_months = now.year * 12 + now.month - 1 - i
@@ -167,9 +214,9 @@ def create_app():
                 Expense.expense_date <= ed,
                 Expense.is_deleted == 0,
             ).all()
-            s = sum(float(x.amount) for x in rows)
-            buckets.append({"period": f"{y}-{m:02d}", "spend": s})
-        return jsonify({"trend_rows": buckets})
+            total = sum((x.amount for x in rows), Decimal("0.00"))
+            buckets.append({"month": f"{y}-{m:02d}", "total": float(total)})
+        return jsonify({"monthly_series": buckets})
 
     return app
 
@@ -177,4 +224,4 @@ def create_app():
 app = create_app()
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5001, debug=True)
+    app.run(host="0.0.0.0", port=5001, debug=os.getenv("FLASK_DEBUG") == "1")
